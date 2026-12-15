@@ -1,12 +1,9 @@
-﻿const http = require("node:http");
+﻿
+const http = require("node:http");
+const { pool, initDb } = require("./db");
 
 const PORT = process.env.PORT || 3000;
 const HOST = "127.0.0.1";
-
-let items = [
-  { id: 1, name: "Sample Item", completed: false }
-];
-let nextId = 2;
 
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, { "Content-Type": "application/json" });
@@ -51,103 +48,138 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const { pathname } = url;
 
-  if (req.method === "GET" && pathname === "/") {
-    sendJson(res, 200, { message: "Hello from Node.js HTTP server" });
-    return;
-  }
+  try {
+    if (req.method === "GET" && pathname === "/") {
+      sendJson(res, 200, { message: "Hello from Node.js HTTP server" });
+      return;
+    }
 
-  if (req.method === "GET" && pathname === "/health") {
-    sendJson(res, 200, { status: "ok", uptime: process.uptime() });
-    return;
-  }
+    if (req.method === "GET" && pathname === "/health") {
+      await pool.query("SELECT 1;");
+      sendJson(res, 200, { status: "ok", db: "connected", uptime: process.uptime() });
+      return;
+    }
 
-  // GET /items
-  if (req.method === "GET" && pathname === "/items") {
-    sendJson(res, 200, { count: items.length, data: items });
-    return;
-  }
+    // GET /items
+    if (req.method === "GET" && pathname === "/items") {
+      const { rows } = await pool.query(
+        "SELECT id, name, completed, created_at FROM items ORDER BY id ASC;"
+      );
+      sendJson(res, 200, { count: rows.length, data: rows });
+      return;
+    }
 
-  // POST /items
-  if (req.method === "POST" && pathname === "/items") {
-    try {
+    // POST /items
+    if (req.method === "POST" && pathname === "/items") {
       const body = await parseJsonBody(req);
       if (!body.name || typeof body.name !== "string" || !body.name.trim()) {
         sendJson(res, 400, { error: "Field 'name' is required and must be a non-empty string" });
         return;
       }
 
-      const newItem = {
-        id: nextId++,
-        name: body.name.trim(),
-        completed: Boolean(body.completed),
-      };
-      items.push(newItem);
-      sendJson(res, 201, { data: newItem });
-    } catch (err) {
-      const code = err.message === "Payload too large" ? 413 : 400;
-      sendJson(res, code, { error: err.message });
-    }
-    return;
-  }
-
-  // Routes with /items/:id
-  const itemId = getItemId(pathname);
-  if (itemId !== null) {
-    const index = items.findIndex((item) => item.id === itemId);
-
-    // GET /items/:id
-    if (req.method === "GET") {
-      if (index === -1) {
-        sendJson(res, 404, { error: `Item ${itemId} not found` });
-        return;
-      }
-      sendJson(res, 200, { data: items[index] });
+      const { rows } = await pool.query(
+        `INSERT INTO items (name, completed)
+         VALUES ($1, $2)
+         RETURNING id, name, completed, created_at;`,
+        [body.name.trim(), Boolean(body.completed)]
+      );
+      sendJson(res, 201, { data: rows[0] });
       return;
     }
 
-    // PUT /items/:id
-    if (req.method === "PUT") {
-      if (index === -1) {
-        sendJson(res, 404, { error: `Item ${itemId} not found` });
+    // Routes with /items/:id
+    const itemId = getItemId(pathname);
+    if (itemId !== null) {
+      // GET /items/:id
+      if (req.method === "GET") {
+        const { rows } = await pool.query(
+          "SELECT id, name, completed, created_at FROM items WHERE id = $1;",
+          [itemId]
+        );
+        if (rows.length === 0) {
+          sendJson(res, 404, { error: `Item ${itemId} not found` });
+          return;
+        }
+        sendJson(res, 200, { data: rows[0] });
         return;
       }
 
-      try {
+      // PUT /items/:id
+      if (req.method === "PUT") {
+        const existingRes = await pool.query(
+          "SELECT id, name, completed FROM items WHERE id = $1;",
+          [itemId]
+        );
+        if (existingRes.rows.length === 0) {
+          sendJson(res, 404, { error: `Item ${itemId} not found` });
+          return;
+        }
+
         const body = await parseJsonBody(req);
+        const current = existingRes.rows[0];
+        let nextName = current.name;
+        let nextCompleted = current.completed;
+
         if (body.name !== undefined) {
           if (typeof body.name !== "string" || !body.name.trim()) {
             sendJson(res, 400, { error: "Field 'name' must be a non-empty string" });
             return;
           }
-          items[index].name = body.name.trim();
+          nextName = body.name.trim();
         }
         if (body.completed !== undefined) {
-          items[index].completed = Boolean(body.completed);
+          nextCompleted = Boolean(body.completed);
         }
 
-        sendJson(res, 200, { data: items[index] });
-      } catch (err) {
-        const code = err.message === "Payload too large" ? 413 : 400;
-        sendJson(res, code, { error: err.message });
-      }
-      return;
-    }
-
-    // DELETE /items/:id
-    if (req.method === "DELETE") {
-      if (index === -1) {
-        sendJson(res, 404, { error: `Item ${itemId} not found` });
+        const { rows } = await pool.query(
+          `UPDATE items
+           SET name = $1, completed = $2
+           WHERE id = $3
+           RETURNING id, name, completed, created_at;`,
+          [nextName, nextCompleted, itemId]
+        );
+        sendJson(res, 200, { data: rows[0] });
         return;
       }
-      const [deleted] = items.splice(index, 1);
-      sendJson(res, 200, { deleted });
+
+      // DELETE /items/:id
+      if (req.method === "DELETE") {
+        const { rows } = await pool.query(
+          "DELETE FROM items WHERE id = $1 RETURNING id, name, completed, created_at;",
+          [itemId]
+        );
+        if (rows.length === 0) {
+          sendJson(res, 404, { error: `Item ${itemId} not found` });
+          return;
+        }
+        sendJson(res, 200, { deleted: rows[0] });
+        return;
+      }
+    }
+
+    sendJson(res, 404, { error: "Not Found" });
+  } catch (err) {
+    if (err.message === "Payload too large") {
+      sendJson(res, 413, { error: err.message });
       return;
     }
+    if (err.message === "Invalid JSON" || err instanceof SyntaxError) {
+      sendJson(res, 400, { error: "Invalid JSON" });
+      return;
+    }
+    console.error("Database / Server error:", err);
+    sendJson(res, 500, { error: "Internal Server Error" });
   }
-
-  sendJson(res, 404, { error: "Not Found" });
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Server running at http://${HOST}:${PORT}`);
-});
+(async () => {
+  try {
+    await initDb();
+    server.listen(PORT, HOST, () => {
+      console.log(`Server running at http://${HOST}:${PORT}`);
+    });
+  } catch (err) {
+    console.error("Failed to initialize database:", err);
+    process.exit(1);
+  }
+})();
